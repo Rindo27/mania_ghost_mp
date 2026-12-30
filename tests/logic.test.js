@@ -120,13 +120,17 @@ test('ghosts rise with judged progress and the live player re-ranks', () => {
   assert.equal(late.items[0].rankText, '#1');
 });
 
-test('ghost accuracy stays at the recorded final accuracy rather than a reconstructed curve', () => {
-  const fakeRunning = ghost(1000, now - 30000, {
-    accuracy: 95.38,
-    accuracyCurve: [99.9, 99.9, 99.9, 99.9, 99.9, 99.9, 99.9, 99.9, 99.9, 99.9, 99.9]
-  });
-  const view = Logic.buildViewModel({}, liveData(5, 300), ghostState([fakeRunning]), now);
-  assert.equal(view.items[0].metricText, '95.38%');
+test('ghost accuracy follows the reconstructed curve by progress and falls back to the recorded value', () => {
+  const curve = [0, 100, 100, 90, 80, 60, 60, 70, 70, 80, 95.38];
+  const running = ghost(1000, now - 30000, { accuracy: 95.38, accuracyCurve: curve });
+  const mid = Logic.buildViewModel({}, liveData(5, 300), ghostState([running]), now);
+  assert.equal(mid.items[0].metricText, '60.00%');
+  const end = Logic.buildViewModel({}, liveData(10, 900), ghostState([running]), now);
+  assert.equal(end.items[0].metricText, '95.38%');
+
+  const legacy = ghost(1000, now - 30000, { accuracy: 95.38, accuracyCurve: [] });
+  const fallback = Logic.buildViewModel({}, liveData(5, 300), ghostState([legacy]), now);
+  assert.equal(fallback.items[0].metricText, '95.38%');
 });
 
 test('live rank falls when the player falls behind a ghost again', () => {

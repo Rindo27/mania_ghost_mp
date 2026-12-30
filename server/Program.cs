@@ -788,7 +788,7 @@ namespace ManiaGhostMp
             return map;
         }
 
-        private static void ReadReplayPresses(string replayPath, int keyCount, List<double>[] presses)
+        private static void ReadReplayPresses(string replayPath, int keyCount, List<double>[] presses, List<double>[] releases)
         {
             byte[] data = ReadAllBytesShared(replayPath);
             using (BinaryReader reader = new BinaryReader(new MemoryStream(data), Encoding.UTF8))
@@ -855,7 +855,10 @@ namespace ManiaGhostMp
                     for (int lane = 0; lane < keyCount; lane++)
                     {
                         int bit = 1 << lane;
-                        if ((keys & bit) != 0 && (previousKeys & bit) == 0) presses[lane].Add(currentTime);
+                        bool down = (keys & bit) != 0;
+                        bool wasDown = (previousKeys & bit) != 0;
+                        if (down && !wasDown) presses[lane].Add(currentTime);
+                        else if (!down && wasDown) releases[lane].Add(currentTime);
                     }
                     previousKeys = keys;
                 }
@@ -899,8 +902,13 @@ namespace ManiaGhostMp
                 throw new FileNotFoundException("replay file not found: " + replayPath);
 
             List<double>[] presses = new List<double>[map.KeyCount];
-            for (int lane = 0; lane < map.KeyCount; lane++) presses[lane] = new List<double>();
-            ReadReplayPresses(replayPath, map.KeyCount, presses);
+            List<double>[] releases = new List<double>[map.KeyCount];
+            for (int lane = 0; lane < map.KeyCount; lane++)
+            {
+                presses[lane] = new List<double>();
+                releases[lane] = new List<double>();
+            }
+            ReadReplayPresses(replayPath, map.KeyCount, presses, releases);
 
             List<JudgementEvent> events = new List<JudgementEvent>(totalNotes);
             for (int lane = 0; lane < map.KeyCount; lane++)
@@ -908,50 +916,82 @@ namespace ManiaGhostMp
                 List<BeatmapNote> laneNotes = new List<BeatmapNote>();
                 for (int i = 0; i < map.Notes.Count; i++)
                     if (map.Notes[i].Lane == lane) laneNotes.Add(map.Notes[i]);
-                int noteIndex = 0;
-                for (int p = 0; p < presses[lane].Count; p++)
+                List<double> lanePresses = presses[lane];
+                List<double> laneReleases = releases[lane];
+                int pressIndex = 0;
+                int releaseIndex = 0;
+                for (int n = 0; n < laneNotes.Count; n++)
                 {
-                    double pressTime = presses[lane][p];
-                    while (noteIndex < laneNotes.Count)
-                    {
-                        BeatmapNote note = laneNotes[noteIndex];
-                        if (pressTime < note.Time - windows.Miss)
-                        {
-                            // Too early for the current note in this lane; ignore this tap.
-                            break;
-                        }
-                        if (pressTime > note.Time + windows.Miss)
-                        {
-                            JudgementEvent miss = new JudgementEvent();
-                            miss.Time = note.Time + windows.Miss;
-                            miss.NoteTime = note.Time;
-                            miss.Lane = lane;
-                            miss.Grade = 5;
-                            events.Add(miss);
-                            noteIndex++;
-                            continue;
-                        }
+                    BeatmapNote note = laneNotes[n];
 
+                    // Drop taps that happened before this note's hit window.
+                    while (pressIndex < lanePresses.Count && lanePresses[pressIndex] < note.Time - windows.Miss)
+                        pressIndex++;
+
+                    if (pressIndex >= lanePresses.Count || lanePresses[pressIndex] > note.Time + windows.Miss)
+                    {
+                        // No press for the head of this note: miss. Any pending press is too
+                        // late for this note, so keep it for the next note in this lane.
+                        JudgementEvent miss = new JudgementEvent();
+                        miss.Time = note.Time + windows.Miss;
+                        miss.NoteTime = note.Time;
+                        miss.Lane = lane;
+                        miss.Grade = 5;
+                        events.Add(miss);
+                        continue;
+                    }
+
+                    double pressTime = lanePresses[pressIndex];
+                    pressIndex++;
+                    int headGrade = ClassifyHit(Math.Abs(pressTime - note.Time), windows);
+
+                    if (!note.IsHold)
+                    {
                         JudgementEvent hit = new JudgementEvent();
                         hit.Time = pressTime;
                         hit.NoteTime = note.Time;
                         hit.Lane = lane;
-                        hit.Grade = ClassifyHit(Math.Abs(pressTime - note.Time), windows);
+                        hit.Grade = headGrade;
                         events.Add(hit);
-                        noteIndex++;
-                        break;
+                        continue;
                     }
-                }
-                while (noteIndex < laneNotes.Count)
-                {
-                    BeatmapNote note = laneNotes[noteIndex];
-                    JudgementEvent miss = new JudgementEvent();
-                    miss.Time = note.Time + windows.Miss;
-                    miss.NoteTime = note.Time;
-                    miss.Lane = lane;
-                    miss.Grade = 5;
-                    events.Add(miss);
-                    noteIndex++;
+
+                    // Hold note: judge the release near EndTime as well; the final grade is
+                    // the worse of head and tail, as in osu!mania.
+                    while (releaseIndex < laneReleases.Count && laneReleases[releaseIndex] <= pressTime)
+                        releaseIndex++;
+                    double endTime = note.EndTime > note.Time ? note.EndTime : note.Time;
+                    double completionTime;
+                    int tailGrade;
+                    if (releaseIndex >= laneReleases.Count)
+                    {
+                        // Still held when the replay ends: count as held through the end.
+                        completionTime = endTime;
+                        tailGrade = 0;
+                    }
+                    else
+                    {
+                        double releaseTime = laneReleases[releaseIndex];
+                        releaseIndex++;
+                        if (releaseTime >= endTime)
+                        {
+                            // Releasing at or after the end is not penalised in osu!stable.
+                            completionTime = endTime;
+                            tailGrade = 0;
+                        }
+                        else
+                        {
+                            // Early release: graded by how early it was; too early is a miss.
+                            tailGrade = ClassifyHit(endTime - releaseTime, windows);
+                            completionTime = releaseTime;
+                        }
+                    }
+                    JudgementEvent hold = new JudgementEvent();
+                    hold.Time = completionTime;
+                    hold.NoteTime = note.Time;
+                    hold.Lane = lane;
+                    hold.Grade = Math.Max(headGrade, tailGrade);
+                    events.Add(hold);
                 }
             }
             if (events.Count != totalNotes)
@@ -997,6 +1037,12 @@ namespace ManiaGhostMp
             }
 
             double ratio = simulatedScore > 0.0 ? rec.Score / simulatedScore : 0.0;
+            double simulatedFinalAccuracy = simulatedAccuracy[totalNotes];
+            // The reconstructed run can differ slightly from the recorded result (holds and
+            // rate mods are approximated). Scale the whole accuracy curve so its last point
+            // equals the recorded accuracy in scores.db while keeping the in-run shape.
+            double accuracyScale = simulatedFinalAccuracy > 0.0001 ? rec.Accuracy / simulatedFinalAccuracy : 1.0;
+            if (accuracyScale <= 0.0) accuracyScale = 1.0;
             GhostCurve curve = new GhostCurve();
             curve.CurveType = "replay";
             curve.SimulatedFinalAccuracy = Math.Round(simulatedAccuracy[totalNotes], 2);
@@ -1011,7 +1057,7 @@ namespace ManiaGhostMp
                 if (scaled < 0) scaled = 0;
                 previous = scaled;
                 curve.ScoreCurve.Add(scaled);
-                curve.AccuracyCurve.Add(Math.Round(Math.Max(0.0, Math.Min(100.0, simulatedAccuracy[i])), 2));
+                curve.AccuracyCurve.Add(Math.Round(Math.Max(0.0, Math.Min(100.0, simulatedAccuracy[i] * accuracyScale)), 2));
             }
             curve.ScoreCurve[totalNotes] = rec.Score;
             curve.AccuracyCurve[totalNotes] = rec.Accuracy;
@@ -1077,6 +1123,12 @@ namespace ManiaGhostMp
             {
                 if (i > 0) sb.Append(',');
                 sb.Append(c.ScoreCurve[i].ToString(CultureInfo.InvariantCulture));
+            }
+            sb.Append("],\"accuracyCurve\":[");
+            for (int i = 0; i < c.AccuracyCurve.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(c.AccuracyCurve[i].ToString("0.00", CultureInfo.InvariantCulture));
             }
             sb.Append("]}");
         }

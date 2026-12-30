@@ -180,10 +180,13 @@
   }
 
   function ghostAccuracyAt(ghost, progress) {
-    // Use the final accuracy recorded in scores.db for this historical play.
-    // Reconstructed mid-run accuracy can drift above that value and makes
-    // ghosts look artificially accurate.
-    return finiteNumber(ghost && ghost.accuracy, 0);
+    // Follow the reconstructed per-judgement accuracy curve (the server scales it so
+    // the last point equals the recorded accuracy in scores.db). Fall back to the
+    // recorded final accuracy when no curve is available.
+    var curve = ghost && Array.isArray(ghost.accuracyCurve) ? ghost.accuracyCurve : [];
+    if (!curve.length) return finiteNumber(ghost && ghost.accuracy, 0);
+    var index = Math.max(0, Math.min(curve.length - 1, Math.round(finiteNumber(progress, 0))));
+    return finiteNumber(curve[index], finiteNumber(ghost && ghost.accuracy, 0));
   }
 
   function compareParticipants(a, b) {

@@ -1,0 +1,5 @@
+2026-12-30 22:40:53.295 starting GhostMpServer 1.0.0 on 127.0.0.1:24052, osuDir=(auto-detect running osu!)
+2026-12-30 22:40:53.311 listening
+2026-12-30 22:41:39.004 auto-detected osu! folder: D:\Visual\osu!
+2026-12-30 22:41:39.075 loaded 21774 mania scores (21915 total) from 3893 groups, version 20261217, D:\Visual\osu!\scores.db
+2026-12-30 22:41:39.081 parsed beatmap 58b1d422b6f7ac1d8c08090c8a7639d3: 1900 notes, 7K, OD 5
