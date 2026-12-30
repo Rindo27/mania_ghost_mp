@@ -141,6 +141,7 @@ namespace ManiaGhostMp
         private static string _lastLoggedError = "";
         private static DateTime _lastErrorLogUtc = DateTime.MinValue;
         private static DateTime _lastDetectAttemptUtc = DateTime.MinValue;
+        private static string _lastDetectedOsuDir = "";
 
         private static int Main(string[] args)
         {
@@ -322,12 +323,20 @@ namespace ManiaGhostMp
             }
 
             // If osu! is not running yet, retry auto-detection at most once per second.
+            // Reuse the last successful auto-detection. Returning "" here when a
+            // second request arrives within the throttle window made that request
+            // see an empty score list (ghosts appeared, then vanished).
+            if (!string.IsNullOrEmpty(_lastDetectedOsuDir) &&
+                File.Exists(Path.Combine(_lastDetectedOsuDir, "scores.db")))
+                return _lastDetectedOsuDir;
+
             if ((DateTime.UtcNow - _lastDetectAttemptUtc).TotalMilliseconds < 1000 && string.IsNullOrEmpty(_configOsuDir))
                 return "";
             _lastDetectAttemptUtc = DateTime.UtcNow;
             string detected = DetectOsuDir();
             if (!string.IsNullOrEmpty(detected))
             {
+                _lastDetectedOsuDir = detected;
                 Log("auto-detected osu! folder: " + detected);
                 return detected;
             }
@@ -1160,7 +1169,7 @@ namespace ManiaGhostMp
                     snap = _snapshot;
                 }
             }
-            if (snap == null)
+            if (snap == null || error.Length > 0)
             {
                 WriteJson(stream, 200, ErrorJson(error.Length > 0 ? error : "scores.db is not available"), headOnly);
                 return;
