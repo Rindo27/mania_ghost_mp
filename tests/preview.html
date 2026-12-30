@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Ghost MP Preview Harness</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <style>
+    /* Used only by this deterministic browser test harness, not by the overlay. */
+    html, body { background: linear-gradient(135deg, #3a2864 0%, #165d7a 42%, #7f3d55 75%, #b17e42 100%); min-height: 100%; }
+    .rank_box, #rank_container { transition: none !important; }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div id="leaderboard_section">
+      <div id="rank_container"></div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var caseName = params.get('case') || 'live';
+      var nativeFetch = window.fetch.bind(window);
+      var md5 = params.get('md5') || 'e689e90f1fd427e2693f275cdad8d78b';
+      var osuFile = params.get('osufile') || "1047505 cosMo@bousouP - Oceanus\\cosMo@bousouP - Oceanus (Faputa) [_KB's Insane].osu";
+      var judged = parseInt(params.get('judged') || '1000', 10);
+      var currentScore = parseInt(params.get('score') || '485000', 10);
+      var totalNotes = 1917;
+
+      function hits(o) { return Object.assign({ geki: 0, '300': 0, katu: 0, '100': 0, '50': 0, '0': 0 }, o || {}); }
+      function proportionalHits(total, perfectShare) {
+        var p = Math.round(total * perfectShare);
+        var rest = total - p;
+        var great = Math.round(rest * 0.72);
+        var good = Math.round(rest * 0.12);
+        var ok = Math.round(rest * 0.08);
+        var meh = Math.round(rest * 0.03);
+        var miss = total - p - great - good - ok - meh;
+        return hits({ geki: p, '300': great, katu: good, '100': ok, '50': meh, '0': miss });
+      }
+      var liveHits = proportionalHits(judged, 0.52);
+
+      var data = {
+        state: { number: 2, name: 'play' },
+        beatmap: {
+          mode: { number: 3, name: 'mania' },
+          checksum: md5,
+          stats: {
+            objects: { total: totalNotes },
+            hitWindow: { perfect: 16.5, great: 39.9, good: 72.9, ok: 102.9, meh: 126.9, miss: 163.9 }
+          }
+        },
+        directPath: { beatmapFile: osuFile },
+        files: { beatmap: osuFile.split('\\').pop() },
+        play: {
+          playerName: 'Player', score: currentScore, accuracy: 94.2,
+          failed: false, hits: liveHits, combo: { current: 120, max: 260 },
+          mods: { number: 0 }
+        },
+        profile: { name: 'Player' },
+        resultsScreen: { playerName: '', score: 0, hits: hits(), mods: { number: 0 }, maxCombo: 0 }
+      };
+
+      if (caseName === 'result') {
+        var resultScore = parseInt(params.get('score') || '878500', 10);
+        var resultHits = proportionalHits(totalNotes, 0.56);
+        data.state = { number: 7, name: 'resultScreen' };
+        data.play.score = resultScore;
+        data.resultsScreen = {
+          playerName: 'Player', score: resultScore, accuracy: 95.5,
+          maxCombo: 500, hits: resultHits, mods: { number: 0 }
+        };
+      }
+
+      window.fetch = function (url, opts) {
+        if (String(url).indexOf('/api/ghosts') >= 0) return nativeFetch(url, opts);
+        return Promise.resolve({
+          ok: true,
+          json: function () {
+            return Promise.resolve({
+              helperUrl: 'http://127.0.0.1:24052',
+              background: 'transparent',
+              opacity: '0%',
+              visibleRows: 8,
+              showDate: true
+            });
+          }
+        });
+      };
+
+      window.ReconnectingWebSocket = function () {
+        var ws = this;
+        setTimeout(function () {
+          if (ws.onopen) ws.onopen();
+          if (ws.onmessage) ws.onmessage({ data: JSON.stringify(data) });
+        }, 120);
+      };
+    })();
+  </script>
+  <script src="../logic.js"></script>
+  <script src="../index.js"></script>
+</body>
+</html>
