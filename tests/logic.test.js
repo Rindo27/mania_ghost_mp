@@ -11,6 +11,11 @@ function test(name, fn) {
 const MD5 = 'e689e90f1fd427e2693f275cdad8d78b';
 const now = 1790000000000;
 
+test('Random is labelled on its own and alongside Mirror', () => {
+  assert.equal(Logic.modsToName(1 << 21), 'RD');
+  assert.equal(Logic.modsToName((1 << 21) | (1 << 30)), 'RD MR');
+});
+
 function hits(overrides) {
   return Object.assign({ geki: 0, '300': 0, katu: 0, '100': 0, '50': 0, '0': 0 }, overrides || {});
 }
@@ -131,6 +136,41 @@ test('ghost accuracy follows the reconstructed curve by progress and falls back 
   const legacy = ghost(1000, now - 30000, { accuracy: 95.38, accuracyCurve: [] });
   const fallback = Logic.buildViewModel({}, liveData(5, 300), ghostState([legacy]), now);
   assert.equal(fallback.items[0].metricText, '95.38%');
+
+  const linear = ghost(1000, now - 30000, { curveType: 'linear', accuracy: 95.38, accuracyCurve: curve });
+  const replayless = Logic.buildViewModel({}, liveData(5, 300), ghostState([linear]), now);
+  assert.equal(replayless.items[0].metricText, '95.38%');
+});
+
+test('V2 uses each ghost clock through chords, pauses, seeks and speed changes', () => {
+  const data = liveData(4, 5);
+  const v2 = ghost(900, now, {
+    mods: 1 << 29, judgementTimesMs: [0, 1000, 1500, 1500, 2000],
+    scoreCurve: [0, 100, 300, 600, 900], accuracyCurve: [0, 100, 80, 90, 95]
+  });
+  const v1 = ghost(800, now, {
+    judgementTimesMs: [0, 1500, 2000], scoreCurve: [0, 400, 800], accuracyCurve: [0, 80, 97]
+  });
+  const linear = ghost(700, now, { ...v1, curveType: 'linear', score: 700, scoreCurve: [0, 350, 700] });
+  const state = ghostState([v2, v1, linear], { totalNotes: 2, progressMode: 'beatmapTime' });
+  function scores(live, speedMod = 0) {
+    data.beatmap.time = { live };
+    data.play.mods.number = (1 << 29) | speedMod;
+    const items = Logic.buildViewModel({}, data, state, now).items.filter(i => !i.isCurrent);
+    return items.map(i => [i.score, i.metricText]);
+  }
+  assert.deepEqual(scores(1000, 64), [[100, '100.00%'], [0, '0.00%'], [0, '98.00%']]);
+  const chord = [[600, '90.00%'], [400, '80.00%'], [350, '98.00%']];
+  assert.deepEqual(scores(1500, 256), chord);
+  assert.deepEqual(scores(1500), chord);
+  assert.equal(scores(2100)[0][0], 900);
+  assert.equal(scores(1499)[0][0], 100);
+  assert.equal(scores(-100)[0][0], 0);
+  const result = Logic.buildViewModel({}, resultData(1, allPerfect(2)), state, now);
+  assert.equal(result.items[0].score, 900);
+  for (const invalid of [null, undefined, NaN, '1000']) assert.equal(scores(invalid)[0][0], 900);
+  state.progressMode = undefined;
+  assert.equal(scores(1000)[0][0], 900);
 });
 
 test('live rank falls when the player falls behind a ghost again', () => {
@@ -167,6 +207,21 @@ test('finished run already written to scores.db is not duplicated as a ghost', (
   assert.deepEqual(view.items.map((i) => i.badgeText), ['GHOST', 'YOU']);
   assert.equal(view.items[1].rankText, '#2');
   assert.equal(view.isResult, true);
+});
+
+test('an identical score already seen during play remains on the result table', () => {
+  const state = ghostState([ghost(650, now - 300000, { id: 'old' })], { seenGhostIds: new Set(['old']) });
+  const view = Logic.buildViewModel({}, resultData(650), state, now);
+  assert.deepEqual(view.items.map(i => i.badgeText), ['GHOST', 'YOU']);
+});
+
+test('a refresh can contain both the old score and the newly written result', () => {
+  const state = ghostState([
+    ghost(650, now - 300000, { id: 'old' }), ghost(650, now - 1000, { id: 'new' })
+  ], { seenGhostIds: new Set(['old']) });
+  const view = Logic.buildViewModel({}, resultData(650), state, now);
+  assert.equal(view.items.length, 2);
+  assert.equal(view.items[0].playedAtMs, now - 300000);
 });
 
 test('result table uses the real final result and ghost endpoints', () => {

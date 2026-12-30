@@ -14,11 +14,15 @@
   var rowElements = new Map();
   var latestData = null;
   var renderTimer = null;
+  var idleTimer = null;
 
   var ghostSeq = 0;
+  var seenGhostIds = new Set();
   var ghostState = newGhostState('');
   var lastRenderedState = -1;
   var lastPlayScore = 0;
+  // A replay may still be written when its history is first requested.
+  var LINEAR_RETRY_DELAYS = [2000, 5000, 10000];
 
   function newGhostState(key) {
     return {
@@ -27,9 +31,11 @@
       total: 0,
       totalNotes: 0,
       loaded: false,
+      seenGhostIds: seenGhostIds,
       error: '',
       loading: false,
-      lastAttempt: 0
+      lastAttempt: 0,
+      linearRetries: 0
     };
   }
 
@@ -81,6 +87,17 @@
     return protocol + '//' + host + '/websocket/v2';
   }
 
+  function clearPlay() {
+    clearTimeout(idleTimer);
+    latestData = null;
+    lastRenderedState = -1;
+    lastPlayScore = 0;
+    ghostSeq++;
+    seenGhostIds = new Set();
+    ghostState = newGhostState('');
+    hideOverlay();
+  }
+
   function startWebSocket() {
     if (socket) return;
     socket = new ReconnectingWebSocket(websocketUrl());
@@ -88,6 +105,7 @@
       console.log('[ghost-mp] connected to tosu v2');
     };
     socket.onclose = function (event) {
+      clearPlay();
       console.log('[ghost-mp] tosu websocket closed', event);
     };
     socket.onerror = function (error) {
@@ -96,24 +114,14 @@
     socket.onmessage = function (event) {
       try {
         latestData = JSON.parse(event.data);
+        // tosu keeps the socket open when the game process disappears.
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(clearPlay, 3000);
         scheduleRender();
       } catch (err) {
         console.log('[ghost-mp] invalid tosu message', err);
       }
     };
-  }
-
-  function hitWindowCsv(data) {
-    var hw = data.beatmap && data.beatmap.stats && data.beatmap.stats.hitWindow;
-    if (!hw) return '';
-    var keys = ['perfect', 'great', 'good', 'ok', 'meh', 'miss'];
-    var values = [];
-    for (var i = 0; i < keys.length; i++) {
-      var value = Number(hw[keys[i]]);
-      if (!Number.isFinite(value) || value <= 0) return '';
-      values.push(value);
-    }
-    return values.join(',');
   }
 
   function contextFromData(data) {
@@ -136,14 +144,17 @@
     return {
       md5: md5,
       osuFile: osuFile,
-      hw: hitWindowCsv(data),
+      // Retain the loaded history on results, even when the clock disappears.
+      timed: isResult ? ghostState.requestTimed :
+        !!(data.play && data.play.mods && (data.play.mods.number & (1 << 29)) &&
+           beatmap.time && Number.isFinite(beatmap.time.live)),
       isResult: isResult,
       stateNumber: stateNumber
     };
   }
 
   function ghostKeyFor(context) {
-    return context.md5 + '|' + context.osuFile + '|' + context.hw;
+    return context.md5 + '|' + context.osuFile + (context.timed ? '|beatmapTime' : '|objects');
   }
 
   function ghostRequestLimit() {
@@ -170,8 +181,8 @@
     var requestKey = ghostState.key;
     var url = base + '/api/ghosts?md5=' + encodeURIComponent(context.md5) +
       '&osu=' + encodeURIComponent(context.osuFile) +
-      '&limit=' + encodeURIComponent(ghostRequestLimit());
-    if (context.hw) url += '&hw=' + encodeURIComponent(context.hw);
+      '&limit=' + encodeURIComponent(ghostRequestLimit()) +
+      (context.timed ? '&progressMode=beatmapTime' : '');
 
     fetch(url, { cache: 'no-store' }).then(function (response) {
       if (!response.ok) throw new Error('ghost service HTTP ' + response.status);
@@ -180,16 +191,25 @@
       if (requestSeq !== ghostSeq || requestKey !== ghostState.key) return;
       if (!json || json.ok !== true) throw new Error((json && json.error) || 'invalid ghost response');
       ghostState.ghosts = Array.isArray(json.ghosts) ? json.ghosts : [];
+      ghostState.progressMode = json.progressMode;
       ghostState.total = Logic.finiteNumber(json.total, ghostState.ghosts.length);
       ghostState.totalNotes = Logic.finiteNumber(json.totalNotes, 0);
+      // History received before results cannot contain this finished run.
+      if (!context.isResult && latestData && latestData.state &&
+          latestData.state.number === Logic.PLAY_STATE) {
+        ghostState.ghosts.forEach(function (ghost) {
+          if (ghost.id) seenGhostIds.add(ghost.id);
+        });
+      }
       ghostState.loaded = true;
       ghostState.error = '';
       ghostState.loading = false;
       scheduleRender();
     }).catch(function (err) {
       if (requestSeq !== ghostSeq || requestKey !== ghostState.key) return;
-      ghostState.loaded = false;
       ghostState.loading = false;
+      // A failed refresh keeps the history that is already displayed.
+      if (ghostState.loaded) return;
       ghostState.error = (err && err.message) || 'ghost service offline';
       scheduleRender();
     });
@@ -200,10 +220,22 @@
     if (force || ghostState.key !== key) {
       ghostSeq++;
       ghostState = newGhostState(key);
+      ghostState.requestTimed = context.timed;
       startGhostFetch(context);
       return;
     }
     if (!ghostState.loading && ghostState.error && now - ghostState.lastAttempt >= 5000) {
+      startGhostFetch(context);
+      return;
+    }
+    // Final scores are exact either way, so only refresh estimates during play.
+    if (!context.isResult && ghostState.loaded && !ghostState.loading &&
+        now - ghostState.lastAttempt >= LINEAR_RETRY_DELAYS[ghostState.linearRetries] &&
+        ghostState.ghosts.some(function (ghost) {
+          // Retry Random only when the server reports a missing replay.
+          return ghost.curveType === 'linear' && (!(ghost.mods & 2097152) || ghost.retryable === true);
+        })) {
+      ghostState.linearRetries++;
       startGhostFetch(context);
     }
   }
@@ -300,6 +332,13 @@
     var currentPlayScore = livePlayScore(latestData);
     var enteringPlay = context.stateNumber === Logic.PLAY_STATE && lastRenderedState !== Logic.PLAY_STATE;
     var retryDetected = context.stateNumber === Logic.PLAY_STATE && lastPlayScore > 10000 && currentPlayScore <= 1000;
+    // The first play packet can still carry the song-select preview time.
+    // Only discard that packet's positive clock while the attempt is untouched.
+    if (enteringPlay && context.timed && currentPlayScore === 0 &&
+        Logic.sumJudged(latestData.play.hits) === 0 && latestData.beatmap.time.live > 0) {
+      latestData.beatmap.time.live = 0;
+    }
+    if (enteringPlay || retryDetected) seenGhostIds = new Set();
     var firstResult = context.isResult && ghostState.key !== key;
     ensureGhosts(context, now, enteringPlay || retryDetected || firstResult);
     lastRenderedState = context.stateNumber;
