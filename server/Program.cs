@@ -68,14 +68,17 @@ namespace ManiaGhostMp
         public string FilePath;
         public int KeyCount;
         public double OverallDifficulty;
+        public bool HasReversedHold;
         public List<BeatmapNote> Notes;
     }
 
     internal sealed class GhostCurve
     {
         public string CurveType;
+        public bool Retryable;
         public List<int> ScoreCurve;
         public List<double> AccuracyCurve;
+        public List<double> JudgementTimesMs;
         public double SimulatedFinalAccuracy;
     }
 
@@ -91,6 +94,16 @@ namespace ManiaGhostMp
         public double NoteTime;
         public int Lane;
         public int Grade;
+        public bool IsHold;
+        public bool IsScoreV2Head;
+    }
+
+    internal sealed class HoldCombo
+    {
+        public double Start;
+        public double End;
+        public int Lane;
+        public bool BreaksCombo;
     }
 
     internal sealed class HitWindows
@@ -102,15 +115,24 @@ namespace ManiaGhostMp
         public double Meh;
         public double Miss;
 
-        public static HitWindows FromOd(double od)
+        public static HitWindows ForReplay(double od, int mods)
         {
+            // Replay timestamps are in beatmap time. Live tosu windows are in wall time
+            // and describe the current player, who may be using different mods.
+            double rate = (mods & (64 | 512)) != 0 ? 1.5 : (mods & 256) != 0 ? 0.75 : 1.0;
+            double difficulty = (mods & 16) != 0 ? 1.4 : (mods & 2) != 0 ? 1.0 / 1.4 : 1.0;
+            double scale = rate / difficulty;
+            od = Math.Max(0, Math.Min(10, od));
+            // Compute V2 in tenths so OD 9 gives exactly 15 ms before flooring.
+            double perfect = (mods & 536870912) == 0 ? 16 :
+                (od <= 5 ? 224 - 6 * od : 249 - 11 * od) / 10.0;
             HitWindows w = new HitWindows();
-            w.Perfect = 16.5;
-            w.Great = 64.5 - 3.0 * od;
-            w.Good = 97.5 - 3.0 * od;
-            w.Ok = 127.5 - 3.0 * od;
-            w.Meh = 151.5 - 3.0 * od;
-            w.Miss = 188.5 - 3.0 * od;
+            w.Perfect = Math.Floor(perfect * scale);
+            w.Great = Math.Floor((64 - 3 * od) * scale);
+            w.Good = Math.Floor((97 - 3 * od) * scale);
+            w.Ok = Math.Floor((127 - 3 * od) * scale);
+            w.Meh = Math.Floor((151 - 3 * od) * scale);
+            w.Miss = Math.Floor((188 - 3 * od) * scale);
             return w;
         }
     }
@@ -120,6 +142,8 @@ namespace ManiaGhostMp
         private const string ServerVersion = "1.0.0";
         private const long UnixEpochTicks = 621355968000000000L;
         private const int TargetPracticeMod = 8388608;
+        private const int RandomMod = 1 << 21;
+        private const int ScoreV2Mod = 1 << 29;
         private const int PlayableMods = 1;
 
         private static readonly object DbLock = new object();
@@ -403,6 +427,7 @@ namespace ManiaGhostMp
             if ((mods & 4096u) != 0) names.Add("SO");
             if ((mods & 8192u) != 0) names.Add("AP");
             if (pf) names.Add("PF");
+            if ((mods & RandomMod) != 0) names.Add("RD");
             if ((mods & 536870912u) != 0) names.Add("V2");
             if ((mods & 1073741824u) != 0) names.Add("MR");
             if ((mods & 32768u) != 0) names.Add("4K");
@@ -527,9 +552,8 @@ namespace ManiaGhostMp
             return result;
         }
 
-        private static void EnsureSnapshotLocked()
+        private static void EnsureSnapshotLocked(string dir)
         {
-            string dir = ResolveOsuDir();
             if (string.IsNullOrEmpty(dir))
                 throw new FileNotFoundException("scores.db not found. Set osuDir in server/config.ini or start osu!.");
             string dbPath = Path.Combine(dir, "scores.db");
@@ -728,8 +752,9 @@ namespace ManiaGhostMp
                         else if (line.StartsWith("OverallDifficulty:", StringComparison.OrdinalIgnoreCase))
                         {
                             double od;
-                            if (double.TryParse(line.Substring(18).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out od))
-                                map.OverallDifficulty = od;
+                            if (!TryFiniteDouble(line.Substring(18).Trim(), out od))
+                                throw new InvalidDataException("invalid beatmap difficulty");
+                            map.OverallDifficulty = od;
                         }
                         continue;
                     }
@@ -742,13 +767,20 @@ namespace ManiaGhostMp
                     if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out time)) continue;
                     if (!int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out type)) continue;
                     int endTime = time;
-                    if ((type & 128) != 0 && parts.Length >= 6)
+                    if ((type & 128) != 0)
                     {
+                        if (parts.Length < 6) throw new InvalidDataException("missing hold end");
                         string endPart = parts[5];
                         int colon = endPart.IndexOf(':');
                         if (colon >= 0) endPart = endPart.Substring(0, colon);
-                        int parsedEnd;
-                        if (int.TryParse(endPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedEnd)) endTime = parsedEnd;
+                        if (!int.TryParse(endPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out endTime))
+                            throw new InvalidDataException("invalid hold end");
+                        if (endTime < time)
+                        {
+                            // Keep history visible without simulating a tail before its head.
+                            map.HasReversedHold = true;
+                            endTime = time;
+                        }
                     }
                     BeatmapNote note = new BeatmapNote();
                     note.Time = time;
@@ -788,14 +820,28 @@ namespace ManiaGhostMp
             return map;
         }
 
-        private static void ReadReplayPresses(string replayPath, int keyCount, List<double>[] presses, List<double>[] releases)
+        private sealed class ReplayPress
         {
+            public double Start;
+            public double End = double.PositiveInfinity;
+        }
+
+        private static bool TryFiniteDouble(string text, out double value)
+        {
+            return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
+                !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        private static void ReadReplayPresses(string replayPath, OsuBeatmap map, List<ReplayPress>[] presses)
+        {
+            int keyCount = map.KeyCount;
             byte[] data = ReadAllBytesShared(replayPath);
             using (BinaryReader reader = new BinaryReader(new MemoryStream(data), Encoding.UTF8))
             {
-                reader.ReadByte(); // gameplay mode
+                if (reader.ReadByte() != 3) throw new InvalidDataException("replay is not osu!mania");
                 reader.ReadInt32(); // replay version
-                ReadOsuString(reader); // beatmap md5
+                if (!string.Equals(ReadOsuString(reader), map.Md5, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("replay beatmap mismatch");
                 ReadOsuString(reader); // player name
                 ReadOsuString(reader); // replay md5
                 for (int i = 0; i < 6; i++) reader.ReadUInt16(); // 300/100/50/geki/katu/miss
@@ -823,45 +869,58 @@ namespace ManiaGhostMp
                     byte[] buffer = new byte[8192];
                     int read;
                     while ((read = lzma.Read(buffer, 0, buffer.Length)) > 0) output.Write(buffer, 0, read);
-                    replayText = Encoding.UTF8.GetString(output.ToArray());
+                    if (output.Length != outputSize) throw new InvalidDataException("incomplete replay data");
+                    replayText = Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
                 }
 
                 double currentTime = 0.0;
                 int previousKeys = 0;
-                string[] frames = replayText.Split(',');
-                for (int f = 0; f < frames.Length; f++)
+                bool hasGameplayFrame = false;
+                // Avoid retaining every frame string at once on long replays.
+                for (int start = 0; start < replayText.Length;)
                 {
-                    string frame = frames[f];
+                    int end = replayText.IndexOf(',', start);
+                    if (end < 0) end = replayText.Length;
+                    string frame = replayText.Substring(start, end - start);
+                    start = end + 1;
                     if (frame.Length == 0) continue;
                     string[] fields = frame.Split('|');
-                    if (fields.Length != 4) continue;
+                    if (fields.Length != 4) throw new InvalidDataException("invalid replay frame");
                     double delta, speed;
                     int keys;
                     long extra;
-                    if (!double.TryParse(fields[0], NumberStyles.Float, CultureInfo.InvariantCulture, out delta)) continue;
-                    if (!double.TryParse(fields[2], NumberStyles.Float, CultureInfo.InvariantCulture, out speed)) continue;
+                    if (!TryFiniteDouble(fields[0], out delta) || !TryFiniteDouble(fields[2], out speed))
+                        throw new InvalidDataException("invalid replay timing");
                     if (!int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out keys))
                     {
                         double keysDouble;
-                        if (!double.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out keysDouble)) continue;
+                        if (!TryFiniteDouble(fields[1], out keysDouble) || keysDouble < int.MinValue || keysDouble > int.MaxValue)
+                            throw new InvalidDataException("invalid replay keys");
                         keys = (int)keysDouble;
                     }
                     long.TryParse(fields[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out extra);
                     if (delta == -12345 && extra != 0) break;
                     currentTime += delta;
+                    if (double.IsInfinity(currentTime)) throw new InvalidDataException("invalid replay clock");
                     // The first two records are cursor initialisation entries (|256|-500|).
                     if (Math.Abs(speed) > 100) continue;
+                    hasGameplayFrame = true;
 
                     for (int lane = 0; lane < keyCount; lane++)
                     {
                         int bit = 1 << lane;
-                        bool down = (keys & bit) != 0;
-                        bool wasDown = (previousKeys & bit) != 0;
-                        if (down && !wasDown) presses[lane].Add(currentTime);
-                        else if (!down && wasDown) releases[lane].Add(currentTime);
+                        if (((keys ^ previousKeys) & bit) == 0) continue;
+                        if ((keys & bit) != 0) presses[lane].Add(new ReplayPress { Start = currentTime });
+                        else presses[lane][presses[lane].Count - 1].End = currentTime;
                     }
                     previousKeys = keys;
                 }
+                if (!hasGameplayFrame) throw new InvalidDataException("no replay gameplay frames");
+                // Keys still down have no release record. Their last known time is the
+                // final frame, so an on-time hold is not judged as held forever.
+                for (int lane = 0; lane < keyCount; lane++)
+                    if ((previousKeys & (1 << lane)) != 0)
+                        presses[lane][presses[lane].Count - 1].End = currentTime;
             }
         }
 
@@ -875,10 +934,83 @@ namespace ManiaGhostMp
             return 5;                               // MISS
         }
 
-        private static GhostCurve BuildLinearCurve(ScoreRecord rec, int totalNotes)
+        private static int ClassifyHold(BeatmapNote note, ReplayPress press, HitWindows windows)
+        {
+            if (press.End < note.EndTime - windows.Meh) return 5;
+            double head = Math.Abs(press.Start - note.Time);
+            // Stable replay samples match a MEH-sized tail error once the
+            // late OK deadline has passed, even if key-up follows immediately.
+            double tail = press.End - note.EndTime;
+            double combined = head + (tail > windows.Ok ? windows.Meh : Math.Abs(tail));
+            if (head <= windows.Perfect * 1.2 && combined < windows.Perfect * 2.4) return 0;
+            if (head <= windows.Great * 1.1 && combined < windows.Great * 2.2) return 1;
+            if (head <= windows.Good && combined < windows.Good * 2) return 2;
+            if (head <= windows.Ok && combined < windows.Ok * 2) return 3;
+            return 4;
+        }
+
+        private static void AddScoreV2Hold(List<JudgementEvent> events, List<double> comboBreaks,
+            BeatmapNote note, int lane, List<ReplayPress> presses, ref int p, HitWindows windows)
+        {
+            const double tailScale = 1.5;
+            double deadline = note.Time + windows.Ok;
+            ReplayPress press = p < presses.Count && presses[p].Start <= deadline ? presses[p++] : null;
+            int head = press == null ? 5 : ClassifyHit(Math.Abs(press.Start - note.Time), windows);
+            double headTime = press == null ? deadline : press.Start;
+            events.Add(new JudgementEvent {
+                Time = headTime, NoteTime = note.Time, Lane = lane, Grade = head, IsScoreV2Head = true
+            });
+
+            // A missed head does not by itself spoil the release. Even on a
+            // short hold the lane can still be claimed through the head MEH window.
+            if (press == null && p < presses.Count &&
+                presses[p].Start <= Math.Max(note.EndTime, note.Time + windows.Meh))
+                press = presses[p++];
+
+            // A dropped hold breaks combo at key-up, before intervening notes.
+            // A re-grab can salvage MEH without breaking the new combo again.
+            bool broken = false;
+            while (press != null && press.End < note.EndTime - tailScale * windows.Meh)
+            {
+                comboBreaks.Add(press.End);
+                broken = true;
+                if (p >= presses.Count || presses[p].Start > note.EndTime) break;
+                press = presses[p++];
+            }
+            double timeout = note.EndTime + tailScale * windows.Ok;
+            int tail = 5;
+            if (press != null && press.End <= timeout)
+            {
+                tail = ClassifyHit(Math.Abs(press.End - note.EndTime) / tailScale, windows);
+                if (broken || press.End < note.EndTime - windows.Meh) tail = Math.Max(4, tail);
+                if (!broken && tail == 4) comboBreaks.Add(press.End);
+            }
+            // Approximate the time of an unclaimed tail at its late deadline.
+            events.Add(new JudgementEvent {
+                Time = Math.Max(headTime, tail == 5 ? timeout : press.End),
+                NoteTime = note.EndTime, Lane = lane, Grade = tail
+            });
+        }
+
+        private static GhostCurve BuildLinearCurve(ScoreRecord rec, OsuBeatmap map, bool timed)
         {
             GhostCurve curve = new GhostCurve();
             curve.CurveType = "linear";
+            int totalNotes = map.Notes.Count;
+            if (timed)
+            {
+                // Without a replay, use nominal settlement times in chart order.
+                List<double> times = new List<double>(totalNotes + 1);
+                foreach (BeatmapNote note in map.Notes)
+                {
+                    if (note.IsHold && (rec.Mods & ScoreV2Mod) != 0) times.Add(note.Time);
+                    times.Add(note.EndTime);
+                }
+                times.Sort();
+                totalNotes = times.Count;
+                times.Insert(0, Math.Min(0, times[0]));
+                curve.JudgementTimesMs = times;
+            }
             curve.ScoreCurve = new List<int>(totalNotes + 1);
             curve.AccuracyCurve = new List<double>(totalNotes + 1);
             curve.SimulatedFinalAccuracy = rec.Accuracy;
@@ -886,14 +1018,100 @@ namespace ManiaGhostMp
             {
                 double ratio = totalNotes > 0 ? (double)i / totalNotes : 1.0;
                 curve.ScoreCurve.Add((int)Math.Round(rec.Score * ratio));
-                curve.AccuracyCurve.Add(Math.Round(rec.Accuracy * ratio, 2));
+                // Accuracy is a ratio, not cumulative progress. No replay means no running estimate.
+                curve.AccuracyCurve.Add(rec.Accuracy);
             }
             if (curve.ScoreCurve.Count > 0) curve.ScoreCurve[totalNotes] = rec.Score;
             if (curve.AccuracyCurve.Count > 0) curve.AccuracyCurve[totalNotes] = rec.Accuracy;
             return curve;
         }
 
-        private static GhostCurve BuildReplayCurve(ScoreRecord rec, string md5, string osuDir, OsuBeatmap map, HitWindows windows)
+        // Stable ScoreV1 replays show the bonus returning to full at multiples
+        // of 384 combo. Hold ticks count towards combo, never towards accuracy.
+        private const int BonusInterval = 384;
+
+        private static void AddHoldTicks(HoldCombo[] active, double time, ref int combo, ref double bonus)
+        {
+            for (int lane = 0; lane < active.Length; lane++)
+            {
+                HoldCombo hold = active[lane];
+                if (hold == null) continue;
+                double until = Math.Min(time, hold.End);
+                int ticks = (int)Math.Floor((until - hold.Start) / 100.0);
+                if (ticks > 0)
+                {
+                    if (combo + ticks >= BonusInterval) bonus = 100.0;
+                    combo = (combo + ticks) % BonusInterval;
+                    hold.Start += ticks * 100.0;
+                }
+                if (time >= hold.End) active[lane] = null;
+            }
+        }
+
+        // Stable ScoreV2 combo weight: log4 of the combo, from 0.5 up to 400 combo.
+        private static double ScoreV2ComboWeight(int combo)
+        {
+            return Math.Max(0.5, Math.Log(Math.Min(400, Math.Max(1, combo)), 4.0));
+        }
+
+        private static int BestLane(double[] scores)
+        {
+            int best = -1;
+            double high = 0;
+            for (int i = 0; i < scores.Length; i++)
+            {
+                if (scores[i] > high) { best = i; high = scores[i]; }
+                else if (scores[i] == high) best = -1;
+            }
+            return best;
+        }
+
+        // Infer the observed permutation directly, including any Mirror flip.
+        // Match only press times to note starts, independently of the final result.
+        private static int[] InferRandomLanes(OsuBeatmap map, List<ReplayPress>[] presses, double window)
+        {
+            int[] chartByKey = new int[] { -1, -1, -1, -1 };
+            double middle = (map.Notes[0].Time + map.Notes[map.Notes.Count - 1].Time) / 2;
+            for (int lane = 0; lane < map.KeyCount; lane++)
+            {
+                double[] first = new double[map.KeyCount];
+                double[] second = new double[map.KeyCount];
+                double[] total = new double[map.KeyCount];
+                int[] next = new int[map.KeyCount];
+                int count = 0;
+                foreach (BeatmapNote note in map.Notes)
+                {
+                    if (note.Lane != lane) continue;
+                    count++;
+                    double[] half = note.Time < middle ? first : second;
+                    for (int key = 0; key < map.KeyCount; key++)
+                    {
+                        List<ReplayPress> times = presses[key];
+                        int p = next[key];
+                        while (p < times.Count && times[p].Start < note.Time) p++;
+                        next[key] = p;
+                        double distance = window;
+                        if (p > 0) distance = Math.Min(distance, note.Time - times[p - 1].Start);
+                        if (p < times.Count) distance = Math.Min(distance, times[p].Start - note.Time);
+                        half[key] += window - distance;
+                        total[key] += window - distance;
+                    }
+                }
+
+                // Conservative empirical thresholds. Both halves must independently
+                // agree on the same unique key, with a 20% lead over every rival.
+                int best = BestLane(total);
+                if (count < 10 || best < 0 || chartByKey[best] != -1 ||
+                    BestLane(first) != best || BestLane(second) != best ||
+                    total[best] < 0.45 * count * window) return null;
+                for (int key = 0; key < map.KeyCount; key++)
+                    if (key != best && total[key] > total[best] * 0.8) return null;
+                chartByKey[best] = lane;
+            }
+            return chartByKey;
+        }
+
+        private static GhostCurve BuildReplayCurve(ScoreRecord rec, string md5, string osuDir, OsuBeatmap map, HitWindows windows, bool timed)
         {
             int totalNotes = map.Notes.Count;
             long fileTime = rec.ReplayTicks - 504911232000000000L;
@@ -901,150 +1119,192 @@ namespace ManiaGhostMp
             if (!File.Exists(replayPath))
                 throw new FileNotFoundException("replay file not found: " + replayPath);
 
-            List<double>[] presses = new List<double>[map.KeyCount];
-            List<double>[] releases = new List<double>[map.KeyCount];
-            for (int lane = 0; lane < map.KeyCount; lane++)
-            {
-                presses[lane] = new List<double>();
-                releases[lane] = new List<double>();
-            }
-            ReadReplayPresses(replayPath, map.KeyCount, presses, releases);
+            List<ReplayPress>[] presses = new List<ReplayPress>[map.KeyCount];
+            for (int lane = 0; lane < map.KeyCount; lane++) presses[lane] = new List<ReplayPress>();
+            ReadReplayPresses(replayPath, map, presses);
 
+            int[] chartByKey = null;
+            if ((rec.Mods & RandomMod) != 0)
+            {
+                chartByKey = InferRandomLanes(map, presses, windows.Ok);
+                if (chartByKey == null) return BuildLinearCurve(rec, map, timed);
+            }
+            List<HoldCombo> holds = new List<HoldCombo>();
+            List<double> comboBreaks = new List<double>();
             List<JudgementEvent> events = new List<JudgementEvent>(totalNotes);
+            bool scoreV2 = (rec.Mods & ScoreV2Mod) != 0;
             for (int lane = 0; lane < map.KeyCount; lane++)
             {
+                // Replay keys are recorded after Mirror has flipped the chart.
+                int chartLane = chartByKey != null ? chartByKey[lane] :
+                    (rec.Mods & 1073741824) != 0 ? map.KeyCount - 1 - lane : lane;
                 List<BeatmapNote> laneNotes = new List<BeatmapNote>();
                 for (int i = 0; i < map.Notes.Count; i++)
-                    if (map.Notes[i].Lane == lane) laneNotes.Add(map.Notes[i]);
-                List<double> lanePresses = presses[lane];
-                List<double> laneReleases = releases[lane];
-                int pressIndex = 0;
-                int releaseIndex = 0;
-                for (int n = 0; n < laneNotes.Count; n++)
+                    if (map.Notes[i].Lane == chartLane) laneNotes.Add(map.Notes[i]);
+                List<ReplayPress> lanePresses = presses[lane];
+                int p = 0;
+                double previousStart = double.NegativeInfinity;
+                foreach (BeatmapNote note in laneNotes)
                 {
-                    BeatmapNote note = laneNotes[n];
+                    // Dense V1 replays match stable's counts when an extra press
+                    // before the preceding note's start cannot take the next note.
+                    double earliest = note.Time - windows.Miss;
+                    if (!scoreV2) earliest = Math.Max(earliest, previousStart);
+                    previousStart = note.Time;
+                    while (p < lanePresses.Count && lanePresses[p].Start < earliest) p++;
 
-                    // Drop taps that happened before this note's hit window.
-                    while (pressIndex < lanePresses.Count && lanePresses[pressIndex] < note.Time - windows.Miss)
-                        pressIndex++;
-
-                    if (pressIndex >= lanePresses.Count || lanePresses[pressIndex] > note.Time + windows.Miss)
+                    bool hold = note.IsHold;
+                    if (scoreV2 && hold)
                     {
-                        // No press for the head of this note: miss. Any pending press is too
-                        // late for this note, so keep it for the next note in this lane.
-                        JudgementEvent miss = new JudgementEvent();
-                        miss.Time = note.Time + windows.Miss;
-                        miss.NoteTime = note.Time;
-                        miss.Lane = lane;
-                        miss.Grade = 5;
-                        events.Add(miss);
+                        AddScoreV2Hold(events, comboBreaks, note, lane, lanePresses, ref p, windows);
                         continue;
                     }
 
-                    double pressTime = lanePresses[pressIndex];
-                    pressIndex++;
-                    int headGrade = ClassifyHit(Math.Abs(pressTime - note.Time), windows);
-
-                    if (!note.IsHold)
+                    // A missed head can still be recovered during the hold for a MEH.
+                    double deadline = hold ? Math.Max(note.EndTime, note.Time + windows.Meh) : note.Time + windows.Ok;
+                    JudgementEvent hit = new JudgementEvent { NoteTime = note.Time, Lane = lane, IsHold = hold };
+                    if (p >= lanePresses.Count || lanePresses[p].Start > deadline)
                     {
-                        JudgementEvent hit = new JudgementEvent();
-                        hit.Time = pressTime;
-                        hit.NoteTime = note.Time;
-                        hit.Lane = lane;
-                        hit.Grade = headGrade;
-                        events.Add(hit);
-                        continue;
+                        // Keep a late press for the next note in the lane.
+                        if (hold) holds.Add(new HoldCombo { Start = note.Time, End = note.Time, Lane = lane, BreaksCombo = true });
+                        hit.Time = hold ? note.EndTime + windows.Ok : deadline;
+                        hit.Grade = 5;
                     }
-
-                    // Hold note: judge the release near EndTime as well; the final grade is
-                    // the worse of head and tail, as in osu!mania.
-                    while (releaseIndex < laneReleases.Count && laneReleases[releaseIndex] <= pressTime)
-                        releaseIndex++;
-                    double endTime = note.EndTime > note.Time ? note.EndTime : note.Time;
-                    double completionTime;
-                    int tailGrade;
-                    if (releaseIndex >= laneReleases.Count)
+                    else if (!hold)
                     {
-                        // Still held when the replay ends: count as held through the end.
-                        completionTime = endTime;
-                        tailGrade = 0;
+                        hit.Time = lanePresses[p++].Start;
+                        hit.Grade = ClassifyHit(Math.Abs(hit.Time - note.Time), windows);
                     }
                     else
                     {
-                        double releaseTime = laneReleases[releaseIndex];
-                        releaseIndex++;
-                        if (releaseTime >= endTime)
+                        ReplayPress press = lanePresses[p++];
+                        bool broken = false;
+                        while (press.End < note.EndTime - windows.Meh &&
+                               p < lanePresses.Count && lanePresses[p].Start <= note.EndTime)
                         {
-                            // Releasing at or after the end is not penalised in osu!stable.
-                            completionTime = endTime;
-                            tailGrade = 0;
+                            broken = true;
+                            press = lanePresses[p++];
                         }
-                        else
-                        {
-                            // Early release: graded by how early it was; too early is a miss.
-                            tailGrade = ClassifyHit(endTime - releaseTime, windows);
-                            completionTime = releaseTime;
-                        }
+                        hit.Grade = ClassifyHold(note, press, windows);
+                        // A re-grab after the early tail window has opened misses the sustain.
+                        if (broken) hit.Grade = press.Start > note.EndTime - windows.Meh ? 5 : Math.Max(4, hit.Grade);
+                        hit.Time = hit.Grade == 5 ? note.EndTime + windows.Ok :
+                            Math.Min(press.End, note.EndTime + windows.Ok);
+                        holds.Add(new HoldCombo {
+                            Start = press.Start, End = Math.Min(press.End, note.EndTime), Lane = lane,
+                            BreaksCombo = broken || hit.Grade == 5 || press.Start > note.Time + windows.Ok
+                        });
                     }
-                    JudgementEvent hold = new JudgementEvent();
-                    hold.Time = completionTime;
-                    hold.NoteTime = note.Time;
-                    hold.Lane = lane;
-                    hold.Grade = Math.Max(headGrade, tailGrade);
-                    events.Add(hold);
+                    events.Add(hit);
                 }
             }
-            if (events.Count != totalNotes)
-                throw new InvalidDataException("simulation produced " + events.Count + " judgements for " + totalNotes + " notes");
             events.Sort(delegate(JudgementEvent a, JudgementEvent b)
             {
                 int byTime = a.Time.CompareTo(b.Time);
                 if (byTime != 0) return byTime;
                 int byNote = a.NoteTime.CompareTo(b.NoteTime);
                 if (byNote != 0) return byNote;
-                return a.Lane.CompareTo(b.Lane);
+                int byLane = a.Lane.CompareTo(b.Lane);
+                return byLane != 0 ? byLane : b.IsScoreV2Head.CompareTo(a.IsScoreV2Head);
             });
 
             int[] hitValue = new int[] { 320, 300, 200, 100, 50, 0 };
             int[] hitBonusValue = new int[] { 32, 32, 16, 8, 4, 0 };
             int[] hitBonus = new int[] { 2, 1, 0, 0, 0, 0 };
             int[] hitPunishment = new int[] { 0, 0, 8, 24, 44, int.MaxValue };
-            double perfectWeight = (rec.Mods & 536870912) != 0 ? 305.0 : 300.0;
-            double baseScoreUnit = 1000000.0 * 0.5 / totalNotes;
+            double perfectWeight = scoreV2 ? 305.0 : 300.0;
+            double baseScoreUnit = 1000000.0 * 0.5 / events.Count;
+            bool trackCombo = rec.MaxCombo >= BonusInterval && !scoreV2;
+            holds.Sort((a, b) => a.Start.CompareTo(b.Start));
+            comboBreaks.Sort();
+            int nextBreak = 0;
+            HoldCombo[] active = new HoldCombo[map.KeyCount];
+            int nextHold = 0;
+            int combo = 0;
             double bonus = 100.0;
             double simulatedScore = 0.0;
+            // ScoreV2 is 200k for combo and 800k for running accuracy, so a bad
+            // judgement can lower it. MAX and 300 are equal in the combo part.
+            double comboPortion = 0.0;
+            double maxComboPortion = 0.0;
+            if (scoreV2)
+                for (int i = 1; i <= events.Count; i++) maxComboPortion += 300.0 * ScoreV2ComboWeight(i);
             double weightSum = 0.0;
+            // Legacy clients expect N+1 points. Timed clients also see V2 heads.
+            if (timed) totalNotes = events.Count;
             double[] simulatedScores = new double[totalNotes + 1];
             double[] simulatedAccuracy = new double[totalNotes + 1];
+            int completed = 0;
             for (int i = 0; i < events.Count; i++)
             {
+                if (trackCombo)
+                {
+                    while (nextHold < holds.Count && holds[nextHold].Start <= events[i].Time)
+                    {
+                        HoldCombo hold = holds[nextHold++];
+                        AddHoldTicks(active, hold.Start, ref combo, ref bonus);
+                        if (hold.BreaksCombo) combo = 0;
+                        active[hold.Lane] = hold;
+                    }
+                    AddHoldTicks(active, events[i].Time, ref combo, ref bonus);
+                }
                 int grade = events[i].Grade;
-                if (grade == 5) bonus = 0.0;
+                if (scoreV2)
+                {
+                    while (nextBreak < comboBreaks.Count && comboBreaks[nextBreak] <= events[i].Time)
+                    {
+                        combo = 0;
+                        nextBreak++;
+                    }
+                    if (grade == 5) combo = 0;
+                    if (grade != 5) comboPortion += Math.Min(300, hitValue[grade]) * ScoreV2ComboWeight(++combo);
+                }
                 else
                 {
-                    int punishment = hitPunishment[grade];
-                    bonus = Math.Min(100.0, Math.Max(0.0, bonus + hitBonus[grade] - punishment));
+                    if (grade == 5) bonus = 0.0;
+                    else bonus = Math.Min(100.0, Math.Max(0.0, bonus + hitBonus[grade] - hitPunishment[grade]));
+                    simulatedScore += baseScoreUnit * (hitValue[grade] / 320.0);
+                    simulatedScore += baseScoreUnit * (hitBonusValue[grade] * Math.Sqrt(bonus) / 320.0);
                 }
-                simulatedScore += baseScoreUnit * (hitValue[grade] / 320.0);
-                simulatedScore += baseScoreUnit * (hitBonusValue[grade] * Math.Sqrt(bonus) / 320.0);
+                if (trackCombo)
+                {
+                    if (grade >= 4 && !events[i].IsHold) combo = 0;
+                    else if (grade != 5 && ++combo == BonusInterval)
+                    {
+                        combo = 0;
+                        bonus = 100.0;
+                    }
+                }
                 if (grade == 0) weightSum += perfectWeight;
                 else if (grade == 1) weightSum += 300.0;
                 else if (grade == 2) weightSum += 200.0;
                 else if (grade == 3) weightSum += 100.0;
                 else if (grade == 4) weightSum += 50.0;
-                simulatedScores[i + 1] = simulatedScore;
-                simulatedAccuracy[i + 1] = Math.Min(100.0, weightSum * 100.0 / (perfectWeight * (i + 1)));
+                if (scoreV2)
+                {
+                    double accuracy = weightSum / (perfectWeight * (i + 1));
+                    simulatedScore = 200000.0 * comboPortion / maxComboPortion +
+                        800000.0 * Math.Pow(accuracy, 2.0 + 2.0 * accuracy) * (i + 1) / events.Count;
+                }
+                if (!timed && events[i].IsScoreV2Head) continue;
+                completed++;
+                simulatedScores[completed] = simulatedScore;
+                simulatedAccuracy[completed] = Math.Min(100.0, weightSum * 100.0 / (perfectWeight * (i + 1)));
             }
+            if (completed != totalNotes)
+                throw new InvalidDataException("simulation completed " + completed + " of " + totalNotes + " notes");
 
             double ratio = simulatedScore > 0.0 ? rec.Score / simulatedScore : 0.0;
-            double simulatedFinalAccuracy = simulatedAccuracy[totalNotes];
-            // The reconstructed run can differ slightly from the recorded result (holds and
-            // rate mods are approximated). Scale the whole accuracy curve so its last point
-            // equals the recorded accuracy in scores.db while keeping the in-run shape.
-            double accuracyScale = simulatedFinalAccuracy > 0.0001 ? rec.Accuracy / simulatedFinalAccuracy : 1.0;
-            if (accuracyScale <= 0.0) accuracyScale = 1.0;
+            // Keep early accuracy independent of later reconstruction errors.
+            // Only the final judgement uses the recorded accuracy.
             GhostCurve curve = new GhostCurve();
             curve.CurveType = "replay";
+            if (timed)
+            {
+                curve.JudgementTimesMs = new List<double>(totalNotes + 1);
+                curve.JudgementTimesMs.Add(Math.Min(0, events[0].Time));
+                foreach (JudgementEvent evt in events) curve.JudgementTimesMs.Add(evt.Time);
+            }
             curve.SimulatedFinalAccuracy = Math.Round(simulatedAccuracy[totalNotes], 2);
             curve.ScoreCurve = new List<int>(totalNotes + 1);
             curve.AccuracyCurve = new List<double>(totalNotes + 1);
@@ -1052,23 +1312,33 @@ namespace ManiaGhostMp
             for (int i = 0; i <= totalNotes; i++)
             {
                 int scaled = (int)Math.Round(simulatedScores[i] * ratio);
-                if (scaled < previous) scaled = previous;
-                if (scaled > rec.Score) scaled = rec.Score;
+                if (!scoreV2 && scaled < previous) scaled = previous;
+                if (!scoreV2 && scaled > rec.Score) scaled = rec.Score;
                 if (scaled < 0) scaled = 0;
                 previous = scaled;
                 curve.ScoreCurve.Add(scaled);
-                curve.AccuracyCurve.Add(Math.Round(Math.Max(0.0, Math.Min(100.0, simulatedAccuracy[i] * accuracyScale)), 2));
+                curve.AccuracyCurve.Add(Math.Round(simulatedAccuracy[i], 2));
             }
             curve.ScoreCurve[totalNotes] = rec.Score;
             curve.AccuracyCurve[totalNotes] = rec.Accuracy;
             return curve;
         }
 
-        private static GhostCurve GetGhostCurve(ScoreRecord rec, string md5, string osuDir, OsuBeatmap map, HitWindows windows)
+        private static GhostCurve GetGhostCurve(ScoreRecord rec, string md5, string osuDir, OsuBeatmap map, HitWindows windows, bool timed)
         {
-            string curveKey = md5 + "|" + rec.ReplayTicks.ToString(CultureInfo.InvariantCulture) + "|" +
-                rec.Score.ToString(CultureInfo.InvariantCulture) + "|" + rec.Mods.ToString(CultureInfo.InvariantCulture) + "|" +
-                rec.Accuracy.ToString("0.00", CultureInfo.InvariantCulture);
+            if (map.HasReversedHold) return BuildLinearCurve(rec, map, timed);
+
+            // Only 4K ScoreV1 Random has been validated against real replays.
+            bool random = (rec.Mods & RandomMod) != 0;
+            if (random && (map.KeyCount != 4 || (rec.Mods & ScoreV2Mod) != 0))
+                return BuildLinearCurve(rec, map, timed);
+
+            string curveKey = md5 + (timed ? "|beatmapTime|" : "|objects|") + rec.ReplayTicks.ToString(CultureInfo.InvariantCulture) + "|" +
+                rec.Score.ToString(CultureInfo.InvariantCulture) + "|" + rec.MaxCombo.ToString(CultureInfo.InvariantCulture) + "|" + rec.Mods.ToString(CultureInfo.InvariantCulture) + "|" +
+                rec.Accuracy.ToString("0.00", CultureInfo.InvariantCulture) + "|" +
+                string.Join(",", Array.ConvertAll(new double[] {
+                    windows.Perfect, windows.Great, windows.Good, windows.Ok, windows.Meh, windows.Miss
+                }, value => value.ToString("R", CultureInfo.InvariantCulture)));
             lock (GhostCacheLock)
             {
                 GhostCurve cached;
@@ -1078,13 +1348,16 @@ namespace ManiaGhostMp
             GhostCurve curve;
             try
             {
-                curve = BuildReplayCurve(rec, md5, osuDir, map, windows);
+                curve = BuildReplayCurve(rec, md5, osuDir, map, windows, timed);
             }
             catch (Exception ex)
             {
                 LogErrorThrottled("replay fallback " + md5 + " " + rec.Player + ": " + ex.Message);
-                curve = BuildLinearCurve(rec, map.Notes.Count);
+                GhostCurve fallback = BuildLinearCurve(rec, map, timed);
+                fallback.Retryable = random && (ex is FileNotFoundException || ex is DirectoryNotFoundException);
+                return fallback;
             }
+            if (curve.CurveType == "linear") return curve;
             lock (GhostCacheLock)
             {
                 if (CurveCache.Count > 512) CurveCache.Clear();
@@ -1118,6 +1391,17 @@ namespace ManiaGhostMp
             sb.Append(",\"50\":").Append(r.Count50.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"0\":").Append(r.CountMiss.ToString(CultureInfo.InvariantCulture));
             sb.Append("},\"curveType\":").Append(JsonString(c.CurveType));
+            if (c.Retryable) sb.Append(",\"retryable\":true");
+            if (c.JudgementTimesMs != null)
+            {
+                sb.Append(",\"judgementTimesMs\":[");
+                for (int i = 0; i < c.JudgementTimesMs.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(c.JudgementTimesMs[i].ToString("R", CultureInfo.InvariantCulture));
+                }
+                sb.Append(']');
+            }
             sb.Append(",\"scoreCurve\":[");
             for (int i = 0; i < c.ScoreCurve.Count; i++)
             {
@@ -1164,6 +1448,8 @@ namespace ManiaGhostMp
             if (limit < 1) limit = 1;
             if (limit > 16) limit = 16;
 
+            string mode;
+            bool timed = query.TryGetValue("progressMode", out mode) && mode == "beatmapTime";
             HitWindows explicitWindows = null;
             string hwRaw;
             if (query.TryGetValue("hw", out hwRaw) && !string.IsNullOrEmpty(hwRaw))
@@ -1175,7 +1461,7 @@ namespace ManiaGhostMp
                     bool valid = true;
                     for (int i = 0; i < 6; i++)
                     {
-                        if (!double.TryParse(pieces[i], NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]) ||
+                        if (!TryFiniteDouble(pieces[i], out values[i]) ||
                             values[i] <= 0.0) { valid = false; break; }
                     }
                     if (valid && values[0] <= values[1] && values[1] <= values[2] &&
@@ -1198,30 +1484,26 @@ namespace ManiaGhostMp
             List<ScoreRecord> selected = new List<ScoreRecord>();
             lock (DbLock)
             {
-                try
-                {
-                    EnsureSnapshotLocked();
-                    snap = _snapshot;
-                    if (snap != null)
-                    {
-                        List<ScoreRecord> all;
-                        if (snap.ByMd5.TryGetValue(md5, out all))
-                        {
-                            totalForMap = all.Count;
-                            List<ScoreRecord> sorted = new List<ScoreRecord>(all);
-                            sorted.Sort(CompareScores);
-                            int take = Math.Min(limit, sorted.Count);
-                            for (int i = 0; i < take; i++) selected.Add(sorted[i]);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    error = ex.Message;
-                    snap = _snapshot;
-                }
+                string dir = ResolveOsuDir();
+                try { EnsureSnapshotLocked(dir); }
+                catch (Exception ex) { error = ex.Message; }
+                snap = _snapshot;
+                if (snap != null && (string.IsNullOrEmpty(dir) ||
+                    !string.Equals(snap.DbPath, Path.Combine(dir, "scores.db"), StringComparison.OrdinalIgnoreCase)))
+                    snap = null;
             }
-            if (snap == null || error.Length > 0)
+
+            // Snapshots are never mutated after publication. On a failed refresh,
+            // serve known history or let the overlay retry an inconclusive lookup.
+            List<ScoreRecord> all;
+            if (snap != null && snap.ByMd5.TryGetValue(md5, out all) && all.Count > 0)
+            {
+                totalForMap = all.Count;
+                List<ScoreRecord> sorted = new List<ScoreRecord>(all);
+                sorted.Sort(CompareScores);
+                selected = sorted.GetRange(0, Math.Min(limit, sorted.Count));
+            }
+            else if (snap == null || error.Length > 0)
             {
                 WriteJson(stream, 200, ErrorJson(error.Length > 0 ? error : "scores.db is not available"), headOnly);
                 return;
@@ -1231,6 +1513,7 @@ namespace ManiaGhostMp
                 // No prior local scores on this map: return a valid empty response.
                 StringBuilder empty = new StringBuilder(256);
                 empty.Append("{\"ok\":true,\"md5\":").Append(JsonString(md5));
+                if (timed) empty.Append(",\"progressMode\":\"beatmapTime\"");
                 empty.Append(",\"total\":0,\"returned\":0,\"ghosts\":[]}");
                 WriteJson(stream, 200, empty.ToString(), headOnly);
                 return;
@@ -1242,19 +1525,20 @@ namespace ManiaGhostMp
                 try
                 {
                     OsuBeatmap map = GetOsuBeatmap(osuDir, osuFile, md5);
-                    HitWindows windows = explicitWindows ?? HitWindows.FromOd(map.OverallDifficulty);
                     List<GhostItem> items = new List<GhostItem>();
                     for (int i = 0; i < selected.Count; i++)
                     {
                         GhostItem item = new GhostItem();
                         item.Record = selected[i];
-                        item.Curve = GetGhostCurve(selected[i], md5, osuDir, map, windows);
+                        HitWindows windows = explicitWindows ?? HitWindows.ForReplay(map.OverallDifficulty, item.Record.Mods);
+                        item.Curve = GetGhostCurve(selected[i], md5, osuDir, map, windows, timed);
                         items.Add(item);
                     }
 
                     StringBuilder sb = new StringBuilder(16384);
                     sb.Append('{');
                     sb.Append("\"ok\":true");
+                    if (timed) sb.Append(",\"progressMode\":\"beatmapTime\"");
                     sb.Append(",\"md5\":").Append(JsonString(md5));
                     sb.Append(",\"osuFile\":").Append(JsonString(osuFile));
                     sb.Append(",\"total\":").Append(totalForMap.ToString(CultureInfo.InvariantCulture));
@@ -1262,13 +1546,15 @@ namespace ManiaGhostMp
                     sb.Append(",\"totalNotes\":").Append(map.Notes.Count.ToString(CultureInfo.InvariantCulture));
                     sb.Append(",\"keyCount\":").Append(map.KeyCount.ToString(CultureInfo.InvariantCulture));
                     sb.Append(",\"overallDifficulty\":").Append(map.OverallDifficulty.ToString("0.###", CultureInfo.InvariantCulture));
+                    // Keep the legacy response field as the base (unmodded) window.
+                    HitWindows baseWindows = explicitWindows ?? HitWindows.ForReplay(map.OverallDifficulty, 0);
                     sb.Append(",\"windows\":{");
-                    sb.Append("\"perfect\":").Append(windows.Perfect.ToString("0.###", CultureInfo.InvariantCulture));
-                    sb.Append(",\"great\":").Append(windows.Great.ToString("0.###", CultureInfo.InvariantCulture));
-                    sb.Append(",\"good\":").Append(windows.Good.ToString("0.###", CultureInfo.InvariantCulture));
-                    sb.Append(",\"ok\":").Append(windows.Ok.ToString("0.###", CultureInfo.InvariantCulture));
-                    sb.Append(",\"meh\":").Append(windows.Meh.ToString("0.###", CultureInfo.InvariantCulture));
-                    sb.Append(",\"miss\":").Append(windows.Miss.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append("\"perfect\":").Append(baseWindows.Perfect.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append(",\"great\":").Append(baseWindows.Great.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append(",\"good\":").Append(baseWindows.Good.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append(",\"ok\":").Append(baseWindows.Ok.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append(",\"meh\":").Append(baseWindows.Meh.ToString("0.###", CultureInfo.InvariantCulture));
+                    sb.Append(",\"miss\":").Append(baseWindows.Miss.ToString("0.###", CultureInfo.InvariantCulture));
                     sb.Append("},\"ghosts\":[");
                     for (int i = 0; i < items.Count; i++)
                     {
@@ -1292,7 +1578,7 @@ namespace ManiaGhostMp
             string dir = _configOsuDir ?? "";
             lock (DbLock)
             {
-                try { EnsureSnapshotLocked(); }
+                try { EnsureSnapshotLocked(ResolveOsuDir()); }
                 catch (Exception ex) { error = ex.Message; }
                 Snapshot snap = _snapshot;
                 if (snap != null) dir = Path.GetDirectoryName(snap.DbPath) ?? dir;
@@ -1390,7 +1676,7 @@ namespace ManiaGhostMp
             Snapshot snap = null;
             lock (DbLock)
             {
-                try { EnsureSnapshotLocked(); snap = _snapshot; }
+                try { EnsureSnapshotLocked(ResolveOsuDir()); snap = _snapshot; }
                 catch (Exception ex)
                 {
                     error = ex.Message;

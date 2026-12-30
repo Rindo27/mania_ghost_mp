@@ -100,6 +100,7 @@
     if (has(4096)) names.push('SO');
     if (has(8192)) names.push('AP');
     if (pf) names.push('PF');
+    if (has(2097152)) names.push('RD');
     if (has(536870912)) names.push('V2');
     if (has(1073741824)) names.push('MR');
     if (has(32768)) names.push('4K');
@@ -154,10 +155,11 @@
     return playedAt > 0 && now >= playedAt - 120000 && now - playedAt <= 20 * 60 * 1000;
   }
 
-  function removeCurrentGhost(ghosts, current, now) {
+  function removeCurrentGhost(ghosts, current, now, seenGhostIds) {
     var matchIndex = -1;
     var bestTime = -Infinity;
     for (var i = 0; i < ghosts.length; i++) {
+      if (seenGhostIds && seenGhostIds.has(ghosts[i].id)) continue;
       if (ghostMatchesCurrent(ghosts[i], current, now)) {
         var t = finiteNumber(ghosts[i].playedAtMs, 0);
         if (matchIndex < 0 || t > bestTime) {
@@ -172,6 +174,21 @@
     return copy;
   }
 
+  function progressAtTime(ghost, live, fallback) {
+    var times = ghost.judgementTimesMs;
+    if (!Number.isFinite(live) || !Array.isArray(times) || !Array.isArray(ghost.scoreCurve) ||
+        times.length !== ghost.scoreCurve.length) return fallback;
+    // Index zero is the pre-play value. Find the last settled judgement,
+    // including every event in a chord, without assuming forward playback.
+    var low = 1, high = times.length;
+    while (low < high) {
+      var mid = Math.floor((low + high) / 2);
+      if (times[mid] <= live) low = mid + 1;
+      else high = mid;
+    }
+    return low - 1;
+  }
+
   function ghostScoreAt(ghost, progress) {
     var curve = ghost && Array.isArray(ghost.scoreCurve) ? ghost.scoreCurve : [];
     if (!curve.length) return finiteNumber(ghost && ghost.score, 0);
@@ -180,11 +197,10 @@
   }
 
   function ghostAccuracyAt(ghost, progress) {
-    // Follow the reconstructed per-judgement accuracy curve (the server scales it so
-    // the last point equals the recorded accuracy in scores.db). Fall back to the
-    // recorded final accuracy when no curve is available.
+    // Use running accuracy when available. Legacy and replayless ghosts only
+    // have a meaningful final accuracy.
     var curve = ghost && Array.isArray(ghost.accuracyCurve) ? ghost.accuracyCurve : [];
-    if (!curve.length) return finiteNumber(ghost && ghost.accuracy, 0);
+    if (!curve.length || ghost.curveType === 'linear') return finiteNumber(ghost && ghost.accuracy, 0);
     var index = Math.max(0, Math.min(curve.length - 1, Math.round(finiteNumber(progress, 0))));
     return finiteNumber(curve[index], finiteNumber(ghost && ghost.accuracy, 0));
   }
@@ -258,7 +274,7 @@
     };
 
     var ghosts = ghostState && Array.isArray(ghostState.ghosts) ? ghostState.ghosts.slice() : [];
-    if (isResult) ghosts = removeCurrentGhost(ghosts, current, now);
+    if (isResult) ghosts = removeCurrentGhost(ghosts, current, now, ghostState && ghostState.seenGhostIds);
     ghosts.sort(function (a, b) {
       var byScore = finiteNumber(b.score, 0) - finiteNumber(a.score, 0);
       if (byScore) return byScore;
@@ -282,10 +298,13 @@
       playedAtMs: now
     });
 
+    var live = ghostState && ghostState.progressMode === 'beatmapTime' && beatmap.time
+      ? beatmap.time.live : undefined;
     for (var i = 0; i < ghosts.length; i++) {
       var ghost = ghosts[i];
-      var liveScore = ghostScoreAt(ghost, progress);
-      var liveGhostAccuracy = ghostAccuracyAt(ghost, progress);
+      var index = isResult ? Number.MAX_SAFE_INTEGER : progressAtTime(ghost, live, progress);
+      var liveScore = ghostScoreAt(ghost, index);
+      var liveGhostAccuracy = ghostAccuracyAt(ghost, index);
       var meta = ghost.modsName || modsToName(ghost.mods);
       if (config.showDate) {
         var date = formatShortDate(ghost.playedAtMs);
